@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import random
+from datetime import datetime, timedelta
 
 import discord
 from discord import app_commands
@@ -144,13 +146,40 @@ async def _handle_result(
 
         await _sync_chips(game)
 
-        # Record stats
+        # Record stats & check achievements
         for p in game.players:
             if result.showdown:
-                won = result.showdown["winnings"].get(p.user_id, 0) > 0
+                pot_won = result.showdown["winnings"].get(p.user_id, 0)
+                won = pot_won > 0
             else:
                 won = p.user_id == result.winner_id
+                pot_won = game.pot if won else 0
             await database.record_game(p.user_id, won=won)
+
+            if won and pot_won > 0:
+                await database.update_biggest_pot(p.user_id, pot_won)
+                stats = await database.get_stats(p.user_id)
+                if stats:
+                    chips, played, wins, _ = stats
+                    was_all_in = p.all_in
+                    new_badges = await database.check_and_grant(
+                        p.user_id, chips=chips, games_won=wins,
+                        games_played=played, pot_won=pot_won,
+                        was_all_in=was_all_in,
+                    )
+                    if new_badges:
+                        await _announce_achievements(channel, p.user_id, new_badges)
+            elif not won:
+                # Still check play-count achievements
+                stats = await database.get_stats(p.user_id)
+                if stats:
+                    chips, played, wins, _ = stats
+                    new_badges = await database.check_and_grant(
+                        p.user_id, chips=chips, games_won=wins,
+                        games_played=played,
+                    )
+                    if new_badges:
+                        await _announce_achievements(channel, p.user_id, new_badges)
 
         # Clean up busted players from tracking
         alive = [p for p in game.players if p.chips > 0]
@@ -217,6 +246,21 @@ async def _send_showdown(
             )
 
     await channel.send("\n".join(lines))
+
+
+async def _announce_achievements(
+    channel: discord.abc.Messageable, user_id: int, badges: list[str]
+):
+    """Announce newly earned achievements in chat."""
+    for badge_key in badges:
+        info = database.ACHIEVEMENTS.get(badge_key, {})
+        emoji = info.get("emoji", "\U0001f3c5")
+        name = info.get("name", badge_key)
+        desc = info.get("desc", "")
+        await channel.send(
+            f"\U0001f3c5 **Achievement Unlocked!** <@{user_id}>\n"
+            f"{emoji} **{name}** — {desc}"
+        )
 
 
 # ── Action-command helper ────────────────────────────────────
@@ -474,10 +518,12 @@ async def raise_cmd(interaction: discord.Interaction, amount: int):
 async def points_cmd(interaction: discord.Interaction):
     stats = await database.get_stats(interaction.user.id)
     if stats:
-        chips, played, won = stats
+        chips, played, won, biggest = stats
+        wr = f"{won / played * 100:.0f}%" if played > 0 else "N/A"
         await interaction.response.send_message(
             f"\U0001fa99 **{chips:,}** chips \u00b7 "
-            f"Games: {played} \u00b7 Wins: {won}",
+            f"Games: {played} \u00b7 Wins: {won} ({wr})\n"
+            f"\U0001f3c6 Biggest pot: **{biggest:,}**",
             ephemeral=True,
         )
     else:
@@ -488,6 +534,94 @@ async def points_cmd(interaction: discord.Interaction):
             f"\U0001fa99 **{chips:,}** chips (welcome bonus!)",
             ephemeral=True,
         )
+
+
+@bot.tree.command(name="leaderboard", description="Top players")
+@app_commands.describe(sort="Sort by: chips, wins, or winrate")
+async def leaderboard_cmd(
+    interaction: discord.Interaction,
+    sort: str = "chips",
+):
+    if sort not in ("chips", "wins", "winrate"):
+        sort = "chips"
+    rows = await database.get_leaderboard(order_by=sort)
+    if not rows:
+        await interaction.response.send_message(
+            "No one has played yet!", ephemeral=True
+        )
+        return
+
+    medals = ["\U0001f947", "\U0001f948", "\U0001f949"]
+    lines = [f"**\U0001f3c6 Leaderboard — {sort.upper()}**\n"]
+    for i, (uid, name, chips, played, won) in enumerate(rows):
+        prefix = medals[i] if i < 3 else f"**{i + 1}.**"
+        wr = f"{won / played * 100:.0f}%" if played > 0 else "0%"
+        lines.append(
+            f"{prefix} **{name}** — {chips:,} chips · "
+            f"{won}W/{played}P ({wr})"
+        )
+    await interaction.response.send_message("\n".join(lines))
+
+
+@bot.tree.command(name="daily", description="Claim your daily chip bonus")
+async def daily_cmd(interaction: discord.Interaction):
+    success, amount, streak, msg = await database.claim_daily(
+        interaction.user.id, interaction.user.display_name
+    )
+    if not success:
+        await interaction.response.send_message(msg, ephemeral=True)
+        return
+
+    streak_bar = "\U0001f525" * streak
+    await interaction.response.send_message(
+        f"\U0001f381 **Daily Bonus!** {msg}\n"
+        f"{streak_bar} Streak: {streak}/7"
+    )
+
+    # Check streak achievements
+    stats = await database.get_stats(interaction.user.id)
+    if stats:
+        chips, played, won, _ = stats
+        new_badges = await database.check_and_grant(
+            interaction.user.id, chips=chips, games_won=won,
+            games_played=played, streak=streak
+        )
+        if new_badges:
+            await _announce_achievements(interaction.channel, interaction.user.id, new_badges)
+
+
+@bot.tree.command(name="rebuy", description="Get chips when you're broke")
+async def rebuy_cmd(interaction: discord.Interaction):
+    success, msg = await database.try_rebuy(
+        interaction.user.id, interaction.user.display_name
+    )
+    await interaction.response.send_message(msg, ephemeral=not success)
+
+
+@bot.tree.command(name="achievements", description="View your badges")
+async def achievements_cmd(interaction: discord.Interaction):
+    badges = await database.get_achievements(interaction.user.id)
+    if not badges:
+        await interaction.response.send_message(
+            "No achievements yet. Start playing to earn badges!",
+            ephemeral=True,
+        )
+        return
+
+    lines = ["**\U0001f3c5 Your Achievements**\n"]
+    for badge_key in badges:
+        info = database.ACHIEVEMENTS.get(badge_key, {})
+        emoji = info.get("emoji", "\U0001f3c5")
+        name = info.get("name", badge_key)
+        desc = info.get("desc", "")
+        lines.append(f"{emoji} **{name}** — {desc}")
+
+    # Show locked ones
+    locked = [k for k in database.ACHIEVEMENTS if k not in badges]
+    if locked:
+        lines.append(f"\n\U0001f512 **{len(locked)}** more to unlock!")
+
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
 @bot.tree.command(name="help", description="How to play Poker Night Bot")
@@ -519,7 +653,13 @@ async def help_cmd(interaction: discord.Interaction):
     )
     embed.add_field(
         name="Other",
-        value="`/points` -- Check your chip balance",
+        value=(
+            "`/points` -- Check your chip balance\n"
+            "`/leaderboard` -- Top 10 players\n"
+            "`/daily` -- Claim daily chip bonus\n"
+            "`/rebuy` -- Get chips when broke\n"
+            "`/achievements` -- View your badges"
+        ),
         inline=False,
     )
     embed.set_footer(
@@ -531,12 +671,133 @@ async def help_cmd(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
+# ── Clip Raffle ─────────────────────────────────────────────
+
+
+class ClipSubmitModal(discord.ui.Modal, title="Submit a Clip"):
+    clip_url = discord.ui.TextInput(
+        label="Clip URL",
+        placeholder="Paste your clip link here...",
+        style=discord.TextStyle.short,
+        required=True,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        url = self.clip_url.value.strip()
+        await database.add_clip(
+            interaction.user.id, interaction.user.display_name, url
+        )
+        await interaction.response.send_message(
+            f"Clip submitted! ({url})", ephemeral=True
+        )
+
+
+class ClipView(discord.ui.View):
+    """Persistent view with Submit / Check buttons."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Submit Clip",
+        style=discord.ButtonStyle.green,
+        custom_id="clip:submit",
+        emoji="\U0001f3ac",
+    )
+    async def submit_clip(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await interaction.response.send_modal(ClipSubmitModal())
+
+    @discord.ui.button(
+        label="Check My Clips",
+        style=discord.ButtonStyle.blurple,
+        custom_id="clip:check",
+        emoji="\U0001f4cb",
+    )
+    async def check_clips(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        # Show clips from the current week (Monday to now)
+        today = datetime.utcnow()
+        monday = today - timedelta(days=today.weekday())
+        since = monday.strftime("%Y-%m-%d")
+
+        clips = await database.get_clips(interaction.user.id, since=since)
+        if not clips:
+            await interaction.response.send_message(
+                "You have no clips submitted this week.", ephemeral=True
+            )
+            return
+
+        lines = [f"**Your clips this week** ({len(clips)} total):\n"]
+        for i, (url, submitted) in enumerate(clips[:25], 1):
+            lines.append(f"{i}. {url} — <t:{int(datetime.fromisoformat(submitted).timestamp())}:R>")
+
+        await interaction.response.send_message(
+            "\n".join(lines), ephemeral=True
+        )
+
+
+@bot.tree.command(
+    name="clipsetup",
+    description="Post the clip submission panel in this channel (admin only)",
+)
+@app_commands.default_permissions(manage_guild=True)
+async def clipsetup_cmd(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="\U0001f3ac Clip Raffle",
+        description=(
+            "Submit your clips for a chance to win!\n\n"
+            "**Submit Clip** — paste a link to enter the raffle\n"
+            "**Check My Clips** — see what you've submitted this week"
+        ),
+        color=0x9B59B6,
+    )
+    await interaction.channel.send(embed=embed, view=ClipView())
+    await interaction.response.send_message("Clip panel posted!", ephemeral=True)
+
+
+@bot.tree.command(
+    name="raffle",
+    description="Draw a random clip raffle winner (admin only)",
+)
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.describe(
+    days="Look back this many days (default: 7)",
+)
+async def raffle_cmd(
+    interaction: discord.Interaction,
+    days: int = 7,
+):
+    since = (datetime.utcnow() - timedelta(days=days)).strftime("%Y-%m-%d")
+    clips = await database.get_all_clips_since(since)
+
+    if not clips:
+        await interaction.response.send_message(
+            f"No clips submitted in the last {days} days.", ephemeral=True
+        )
+        return
+
+    user_id, username, url, submitted = random.choice(clips)
+    total_users = len(set(c[0] for c in clips))
+
+    await interaction.response.send_message(
+        f"**\U0001f389 Raffle Winner!**\n\n"
+        f"**{username}** (<@{user_id}>)\n"
+        f"Clip: {url}\n\n"
+        f"_Drawn from {len(clips)} clips by {total_users} users "
+        f"(last {days} days)_"
+    )
+
+
 # ── Bot lifecycle ────────────────────────────────────────────
 
 
 @bot.event
 async def on_ready():
     await database.init_db()
+    bot.add_view(ClipView())  # re-register persistent buttons
     await bot.tree.sync()
     print(f"\u2705 {bot.user} is online -- slash commands synced.")
 

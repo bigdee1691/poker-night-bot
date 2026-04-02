@@ -1,0 +1,15 @@
+[Unit]
+Description=Poker Night Discord Bot
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/poker-night-bot
+ExecStart=/usr/bin/python3 bot.py
+Restart=always
+RestartSec=5
+EnvironmentFile=/root/poker-night-bot/.env
+
+[Install]
+WantedBy=multi-user.target
